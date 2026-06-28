@@ -22,7 +22,7 @@ router.post('/auth/register-or-login', async (req, res) => {
   }
 
   try {
-    let user = await User.findOne({ uid });
+    let user = await User.findOne({ $or: [{ uid }, { email }] });
     
     // Assign admin role if it matches a specific testing email or first user
     let assignedRole = 'user';
@@ -39,12 +39,34 @@ router.post('/auth/register-or-login', async (req, res) => {
         role: assignedRole,
         subscription: 'free'
       });
-      await user.save();
+      try {
+        await user.save();
+      } catch (err) {
+        if (err.code === 11000) {
+          // Concurrent request already inserted the user
+          user = await User.findOne({ $or: [{ uid }, { email }] });
+        } else {
+          throw err;
+        }
+      }
     } else {
       // Update info if it changed
-      if (name && name !== user.name) user.name = name;
-      if (photoURL && photoURL !== user.photoURL) user.photoURL = photoURL;
-      await user.save();
+      let changed = false;
+      if (user.uid !== uid) {
+        user.uid = uid;
+        changed = true;
+      }
+      if (name && name !== user.name) {
+        user.name = name;
+        changed = true;
+      }
+      if (photoURL && photoURL !== user.photoURL) {
+        user.photoURL = photoURL;
+        changed = true;
+      }
+      if (changed) {
+        await user.save();
+      }
     }
 
     // Sign JWT
@@ -88,7 +110,46 @@ router.get('/users/profile', verifyToken, async (req, res) => {
   }
 });
 
-// Admin: Get all users
+// Update Own Profile (name, photoURL)
+router.patch('/users/profile', verifyToken, async (req, res) => {
+  const { name, photoURL } = req.body;
+  if (!name || !name.trim()) {
+    return res.status(400).json({ message: 'Display name is required.' });
+  }
+
+  try {
+    const user = await User.findOneAndUpdate(
+      { uid: req.user.uid },
+      { name: name.trim(), photoURL: (photoURL || '').trim() },
+      { new: true }
+    );
+    if (!user) return res.status(404).json({ message: 'User not found.' });
+
+    // Return a fresh token with updated name
+    const token = jwt.sign(
+      { uid: user.uid, email: user.email, role: user.role, subscription: user.subscription },
+      process.env.JWT_SECRET || 'super_secret_jwt_key_1234567890',
+      { expiresIn: '7d' }
+    );
+
+    res.status(200).json({
+      message: 'Profile updated successfully.',
+      token,
+      user: {
+        uid: user.uid,
+        name: user.name,
+        email: user.email,
+        photoURL: user.photoURL,
+        role: user.role,
+        subscription: user.subscription
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error updating profile.' });
+  }
+});
+
+
 router.get('/users/all', verifyAdmin, async (req, res) => {
   try {
     const users = await User.find({}).sort({ createdAt: -1 });
@@ -655,7 +716,8 @@ router.post('/payments/confirm', verifyToken, async (req, res) => {
       transactionId,
       email: req.user.email,
       uid: req.user.uid,
-      amount: 5.00
+      amount: 5.00,
+      subscriptionType: 'premium'
     });
     await payment.save();
 
@@ -762,11 +824,44 @@ router.get('/analytics/admin', verifyAdmin, async (req, res) => {
     ]);
     const totalCopies = copyAgg.length > 0 ? copyAgg[0].total : 0;
 
+    // Growth Data Aggregations
+    // 1. User Growth
+    const userGrowth = await User.aggregate([
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+      { $project: { date: '$_id', count: 1, _id: 0 } }
+    ]);
+
+    // 2. Prompt Growth
+    const promptGrowth = await Prompt.aggregate([
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+      { $project: { date: '$_id', count: 1, _id: 0 } }
+    ]);
+
+    // 3. Revenue Analytics
+    const revenueData = await Payment.aggregate([
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$date' } }, amount: { $sum: '$amount' } } },
+      { $sort: { _id: 1 } },
+      { $project: { date: '$_id', amount: 1, _id: 0 } }
+    ]);
+
+    // 4. Copy Activity (by prompt creation date for trends, since copy timestamps aren't saved)
+    const copyActivity = await Prompt.aggregate([
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, copies: { $sum: '$copyCount' } } },
+      { $sort: { _id: 1 } },
+      { $project: { date: '$_id', copies: 1, _id: 0 } }
+    ]);
+
     res.status(200).json({
       totalUsers,
       totalPrompts,
       totalReviews,
-      totalCopies
+      totalCopies,
+      userGrowth,
+      promptGrowth,
+      revenueData,
+      copyActivity
     });
   } catch (error) {
     res.status(500).json({ message: 'Admin analytics failed.' });

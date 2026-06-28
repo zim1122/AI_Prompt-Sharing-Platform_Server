@@ -5,6 +5,7 @@ const paymentSchema = new mongoose.Schema({
   email: { type: String, required: true },
   uid: { type: String, required: true },
   amount: { type: Number, required: true }, // e.g. 5.00
+  subscriptionType: { type: String, default: 'premium' },
   date: { type: Date, default: Date.now }
 });
 
